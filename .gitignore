@@ -1,0 +1,8 @@
+.DS_Store
+.build/
+.swiftpm/
+build/
+downloads/
+ios/X100Fer.xcodeproj/
+*.ipa
+*.xcarchive

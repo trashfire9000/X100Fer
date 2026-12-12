@@ -1,0 +1,71 @@
+name: Build X100Fer iOS (.ipa)
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-ios:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode & Swift versions
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Run FujiPTP protocol unit tests
+        run: swift test
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate --spec project.yml
+
+      - name: Build unsigned iOS Release app
+        working-directory: ios
+        run: |
+          xcodebuild \
+            -project X100Fer.xcodeproj \
+            -scheme X100Fer \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath ../build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Package unsigned X100Fer.ipa for SideStore
+        run: |
+          rm -rf build/Payload build/X100Fer.ipa
+          mkdir -p build/Payload
+          cp -R build/DerivedData/Build/Products/Release-iphoneos/X100Fer.app build/Payload/X100Fer.app
+          (cd build && zip -qr X100Fer.ipa Payload)
+          ls -lh build/X100Fer.ipa
+
+      - name: Upload X100Fer.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: X100Fer-iOS-IPA
+          path: build/X100Fer.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release on version tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        permissions:
+          contents: write
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build/X100Fer.ipa

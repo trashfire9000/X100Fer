@@ -285,6 +285,17 @@ final class FujiPTPTests: XCTestCase {
         XCTAssertEqual(events[1], FujiEvent(code: 0xD222, value: 42))
     }
 
+    func testInitFailReasonDecoding() {
+        var w = BinaryWriter()
+        w.writeUInt32(12)
+        w.writeUInt32(PTPIPPacketType.initFail.rawValue)
+        w.writeUInt32(0x2019)
+
+        XCTAssertThrowsError(try FujiInitResponse.decode(from: w.data)) { error in
+            XCTAssertEqual(error as? FujiError, .handshakeRejected(type: 5, reason: 0x2019))
+        }
+    }
+
     func testEndToEndMockX100FSessionAndChunkedDownload() async throws {
         // 2.3 MiB synthetic JPEG to verify multi-chunk GetPartialObject reassembly (3 chunks at 1 MiB)
         var bigJPEG = Data([0xFF, 0xD8, 0xFF, 0xE1])

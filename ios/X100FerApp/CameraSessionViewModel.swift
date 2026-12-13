@@ -23,6 +23,7 @@ struct BatchTransferState: Equatable {
 final class CameraSessionViewModel: ObservableObject {
     @Published var host: String = FujiConstants.defaultHost
     @Published var portText: String = String(FujiConstants.commandPort)
+    @Published var clientName: String = "X100Fer"
     @Published var pinToWiFi: Bool = true
     @Published var fileIntoAlbum: Bool = true
 
@@ -47,10 +48,11 @@ final class CameraSessionViewModel: ObservableObject {
     func connect() {
         let parsedPort = UInt16(portText.trimmingCharacters(in: .whitespaces)) ?? FujiConstants.commandPort
         let trimmedHost = host.trimmingCharacters(in: .whitespaces)
+        let trimmedName = clientName.trimmingCharacters(in: .whitespaces)
         let config = FujiClientConfiguration(
             host: trimmedHost.isEmpty ? FujiConstants.defaultHost : trimmedHost,
             port: parsedPort,
-            clientName: "X100Fer",
+            clientName: trimmedName.isEmpty ? "X100Fer" : trimmedName,
             pinToWiFi: pinToWiFi
         )
 

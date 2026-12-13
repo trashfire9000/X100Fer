@@ -101,10 +101,10 @@ private struct ConnectView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     Text("Quick Checklist")
                         .font(.headline)
-                    stepRow(num: "1", text: "On X100F: open Wireless Communication (Browse Camera or Send).")
-                    stepRow(num: "2", text: "In iOS Settings → Wi-Fi, join the FUJIFILM-X100F network (disable Private Wi-Fi Address if pairing stalls).")
+                    stepRow(num: "1", text: "On X100F: open Wireless Communication. First time pairing? Press CHANGE (Switch Destination) on the camera screen so it accepts X100Fer instead of Fuji Cam Remote.")
+                    stepRow(num: "2", text: "In iOS Settings → Wi-Fi, join the FUJIFILM-X100F network (set Private Wi-Fi Address → Off for this SSID).")
                     stepRow(num: "3", text: "For full 24 MP JPEGs, turn off Resize Image for Smartphone (3M) in X100F Wireless Settings.")
-                    stepRow(num: "4", text: "Tap Connect below, then press OK on the X100F if prompted.")
+                    stepRow(num: "4", text: "Tap Connect below, then press OK on the X100F when prompted.")
                 }
                 .padding()
                 .background(Color(.secondarySystemBackground))
@@ -129,6 +129,16 @@ private struct ConnectView: View {
                             .keyboardType(.numberPad)
                             .multilineTextAlignment(.trailing)
                             .frame(maxWidth: 100)
+                    }
+                    Divider()
+                    HStack {
+                        Text("Client Name")
+                            .foregroundColor(.secondary)
+                        Spacer()
+                        TextField("X100Fer", text: $vm.clientName)
+                            .autocorrectionDisabled()
+                            .multilineTextAlignment(.trailing)
+                            .frame(maxWidth: 160)
                     }
                     Divider()
                     Toggle("Pin socket to Wi-Fi (bypass cellular)", isOn: $vm.pinToWiFi)

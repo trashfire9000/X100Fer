@@ -101,12 +101,25 @@ public actor FujiClient {
         do {
             onStatus?("Connecting to \(config.host):\(config.port)...")
             log("TCP connect \(config.host):\(config.port) (pinToWiFi=\(config.pinToWiFi))")
-            try await conn.connect(
-                host: config.host,
-                port: config.port,
-                pinToWiFi: config.pinToWiFi,
-                timeoutSeconds: config.connectTimeoutSeconds
-            )
+            do {
+                try await conn.connect(
+                    host: config.host,
+                    port: config.port,
+                    pinToWiFi: config.pinToWiFi,
+                    timeoutSeconds: config.connectTimeoutSeconds
+                )
+            } catch {
+                // Match libpict: brief retry in case the X100F TCP 55740 listener is still starting.
+                log("Initial TCP connect failed (\(error.localizedDescription)); retrying in 500ms...")
+                await conn.close()
+                try await Task.sleep(nanoseconds: 500_000_000)
+                try await conn.connect(
+                    host: config.host,
+                    port: config.port,
+                    pinToWiFi: config.pinToWiFi,
+                    timeoutSeconds: config.connectTimeoutSeconds
+                )
+            }
 
             // 1. Fujifilm InitCommandRequest (82 bytes)
             onStatus?("Handshaking with camera...")

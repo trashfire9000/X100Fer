@@ -186,7 +186,8 @@ public struct FujiInitResponse: Sendable, Equatable {
         let length = try reader.readUInt32()
         let type = try reader.readUInt32()
         if type != PTPIPPacketType.initCommandAck.rawValue {
-            throw FujiError.handshakeRejected(type: type)
+            let reason: UInt32? = reader.remaining >= 4 ? (try? reader.readUInt32()) : nil
+            throw FujiError.handshakeRejected(type: type, reason: reason)
         }
         let sessionHint = try reader.readUInt32()
         // Skip 16-byte GUID / reserved words (x1..x4)
@@ -425,7 +426,7 @@ public enum FujiError: Error, LocalizedError, Equatable {
     case connectionFailed(String)
     case connectionClosedByCamera
     case timeout(String)
-    case handshakeRejected(type: UInt32)
+    case handshakeRejected(type: UInt32, reason: UInt32?)
     case invalidPacket(String)
     case ptpError(op: UInt16, code: UInt16)
     case emptyPayload(handle: UInt32)
@@ -443,7 +444,20 @@ public enum FujiError: Error, LocalizedError, Equatable {
             return "The camera closed the Wi-Fi connection."
         case let .timeout(op):
             return "Timed out waiting for camera (\(op))."
-        case let .handshakeRejected(type):
+        case let .handshakeRejected(type, reason):
+            if let reason = reason {
+                let hex = String(format: "0x%04X", reason)
+                switch reason {
+                case 0x2019:
+                    return "Camera rejected pairing (\(hex)): X100F is expecting a previously paired app/device. On your X100F Wireless screen, press CHANGE / Switch Destination (or Reset Wireless Settings), then tap Connect again."
+                case 0x201E:
+                    return "Camera already has an active Wi-Fi session (\(hex)). Close Fuji Cam Remote and restart Wireless Communication on the X100F."
+                case 0x201D:
+                    return "Camera rejected protocol magic (\(hex))."
+                default:
+                    return "Camera rejected PTP/IP handshake (packet 0x\(String(type, radix: 16)), reason \(hex))."
+                }
+            }
             return "Camera rejected PTP/IP handshake (packet type 0x\(String(type, radix: 16)))."
         case let .invalidPacket(detail):
             return "Invalid camera packet: \(detail)"

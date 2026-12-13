@@ -65,6 +65,8 @@ final class MockX100FCameraTransport: FujiByteTransport, @unchecked Sendable {
     }
 
     func receiveExact(_ byteCount: Int, timeoutSeconds: Double) async throws -> Data {
+        // Yield once to simulate real socket latency and expose any actor-reentrancy interleaving bugs.
+        await Task.yield()
         lock.lock()
         defer { lock.unlock() }
         guard inboundQueue.count >= byteCount else {
@@ -356,5 +358,43 @@ final class FujiPTPTests: XCTestCase {
 
         await client.disconnect()
         XCTAssertTrue(mock.receivedGoodbye)
+    }
+
+    func testConcurrentThumbnailFetchesNeverInterleave() async throws {
+        var photos: [UInt32: (filename: String, jpeg: Data, thumb: Data)] = [:]
+        for h in UInt32(1)...20 {
+            var thumb = Data([0xFF, 0xD8, UInt8(h)])
+            thumb.append(Data(repeating: UInt8(h & 0xFF), count: 512))
+            thumb.append(Data([0xFF, 0xD9]))
+            photos[h] = (String(format: "DSCF%04u.JPG", h), thumb, thumb)
+        }
+
+        let mock = MockX100FCameraTransport(requireApprovalPolls: 0, photos: photos)
+        let client = FujiClient(
+            configuration: FujiClientConfiguration(pinToWiFi: false),
+            transportFactory: { mock }
+        )
+
+        _ = try await client.connect()
+
+        // Launch all 20 thumbnail fetches concurrently (just like LazyVGrid onAppear)
+        try await withThrowingTaskGroup(of: (UInt32, Data).self) { group in
+            for h in UInt32(1)...20 {
+                group.addTask {
+                    let data = try await client.fetchThumbnail(handle: h)
+                    return (h, data)
+                }
+            }
+            var received: [UInt32: Data] = [:]
+            for try await (h, data) in group {
+                received[h] = data
+            }
+            XCTAssertEqual(received.count, 20)
+            for h in UInt32(1)...20 {
+                XCTAssertEqual(received[h], photos[h]?.thumb, "Corrupted thumbnail for handle #\(h)")
+            }
+        }
+
+        await client.disconnect()
     }
 }

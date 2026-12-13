@@ -38,7 +38,8 @@ final class CameraSessionViewModel: ObservableObject {
     @Published var logs: [String] = []
 
     private var client: FujiClient?
-    private var inFlightThumbnails: Set<UInt32> = []
+    private var pendingThumbnails: [UInt32] = []
+    private var thumbnailWorkerTask: Task<Void, Never>?
     private var activeTransferTask: Task<Void, Never>?
 
     var isTransferring: Bool {
@@ -79,7 +80,9 @@ final class CameraSessionViewModel: ObservableObject {
                 self.thumbnails.removeAll()
                 self.objectInfos.removeAll()
                 self.selectedHandles.removeAll()
-                self.inFlightThumbnails.removeAll()
+                self.pendingThumbnails.removeAll()
+                self.thumbnailWorkerTask?.cancel()
+                self.thumbnailWorkerTask = nil
                 self.phase = .connected(info)
                 self.appendLog("Ready: \(info.cameraName) — \(orderedHandles.count) photos")
             } catch {
@@ -92,6 +95,8 @@ final class CameraSessionViewModel: ObservableObject {
     func disconnect() {
         activeTransferTask?.cancel()
         activeTransferTask = nil
+        thumbnailWorkerTask?.cancel()
+        thumbnailWorkerTask = nil
         transferState = nil
         UIApplication.shared.isIdleTimerDisabled = false
 
@@ -101,7 +106,7 @@ final class CameraSessionViewModel: ObservableObject {
         thumbnails.removeAll()
         objectInfos.removeAll()
         selectedHandles.removeAll()
-        inFlightThumbnails.removeAll()
+        pendingThumbnails.removeAll()
         phase = .disconnected
 
         Task {
@@ -110,20 +115,34 @@ final class CameraSessionViewModel: ObservableObject {
     }
 
     func loadThumbnailIfNeeded(for handle: UInt32) {
-        guard !isTransferring else { return }
-        guard thumbnails[handle] == nil, !inFlightThumbnails.contains(handle) else { return }
-        guard let client = client else { return }
+        guard thumbnails[handle] == nil else { return }
+        if !pendingThumbnails.contains(handle) {
+            pendingThumbnails.append(handle)
+            // Keep queue sorted ascending so popLast() loads newest/top-of-viewport photos first.
+            pendingThumbnails.sort()
+            if pendingThumbnails.count > 48 {
+                pendingThumbnails.removeFirst(pendingThumbnails.count - 48)
+            }
+        }
+        startThumbnailWorkerIfNeeded()
+    }
 
-        inFlightThumbnails.insert(handle)
-        Task {
-            defer { inFlightThumbnails.remove(handle) }
-            do {
-                let jpegData = try await client.fetchThumbnail(handle: handle)
-                if let image = UIImage(data: jpegData) {
-                    thumbnails[handle] = image
+    private func startThumbnailWorkerIfNeeded() {
+        guard thumbnailWorkerTask == nil, !isTransferring, let client = client else { return }
+        thumbnailWorkerTask = Task {
+            defer { thumbnailWorkerTask = nil }
+            while !Task.isCancelled && !isTransferring {
+                guard let handle = pendingThumbnails.popLast() else { break }
+                if thumbnails[handle] != nil { continue }
+                do {
+                    let jpegData = try await client.fetchThumbnail(handle: handle)
+                    if let image = UIImage(data: jpegData) {
+                        thumbnails[handle] = image
+                    }
+                } catch {
+                    if Task.isCancelled { break }
+                    appendLog("Thumb #\(handle) skipped: \(error.localizedDescription)")
                 }
-            } catch {
-                appendLog("Thumb #\(handle) skipped: \(error.localizedDescription)")
             }
         }
     }
@@ -181,6 +200,10 @@ final class CameraSessionViewModel: ObservableObject {
     private func download(handles toDownload: [UInt32]) {
         guard let client = client, !isTransferring else { return }
 
+        // Pause background thumbnail loading so the full Wi-Fi pipe goes to downloads.
+        thumbnailWorkerTask?.cancel()
+        thumbnailWorkerTask = nil
+
         let bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "X100FerTransfer") { [weak self] in
             Task { @MainActor in
                 self?.cancelTransfer()
@@ -198,6 +221,7 @@ final class CameraSessionViewModel: ObservableObject {
                 }
                 self.transferState = nil
                 self.activeTransferTask = nil
+                self.startThumbnailWorkerIfNeeded()
             }
 
             do {

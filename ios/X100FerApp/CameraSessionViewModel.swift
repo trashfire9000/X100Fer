@@ -261,6 +261,7 @@ final class CameraSessionViewModel: ObservableObject {
             var pendingSave: PendingSave?
             let batchStart = Date()
 
+            @MainActor
             func flushPendingSave() async throws {
                 guard let pending = pendingSave else { return }
                 pendingSave = nil

@@ -292,14 +292,17 @@ public actor FujiClient {
 
     /// Downloads a full-resolution photo via Fujifilm's `GetPartialObject` (`0x101B`) loop.
     /// Sets `0xD227 = 1` before `GetObjectInfo` so the camera reports the true full-res file size,
-    /// streams in `chunkSize` (default 1 MiB) chunks, and resets `0xD227 = 0` afterward.
+    /// requests up to `chunkSize` (default 16 MiB) per PTP transaction while streaming incoming
+    /// payload bytes in 128 KiB slices for live progress and per-slice timeouts, handles short
+    /// replies by advancing by actual bytes received, falls back to 1 MiB on large-chunk PTP
+    /// rejection, and resets `0xD227 = 0` afterward.
     public func downloadPhoto(
         handle: UInt32,
         chunkSize: UInt32? = nil,
         onProgress: ProgressHandler? = nil
     ) async throws -> DownloadedPhoto {
         try await withIOLock {
-            let effectiveChunk = max(65_536, chunkSize ?? config.chunkSize)
+            var effectiveChunk = max(65_536, chunkSize ?? config.chunkSize)
 
             try await pollEventsUnlocked()
             _ = try? await setPropUInt16Unlocked(.enableCorrectFileSize, value: 1)
@@ -330,6 +333,7 @@ public actor FujiClient {
 
                 let startTime = Date()
                 var offset: UInt32 = 0
+                var chunkRequests = 0
 
                 while Int(offset) < totalBytes {
                     if Task.isCancelled {
@@ -338,40 +342,71 @@ public actor FujiClient {
 
                     let remaining = UInt32(totalBytes) - offset
                     let requestSize = min(remaining, effectiveChunk)
+                    var chunkBytesReceived: UInt32 = 0
 
-                    let chunkResp = try await sendCommandUnlocked(
-                        .getPartialObject,
-                        params: [handle, offset, requestSize]
-                    )
+                    do {
+                        chunkRequests += 1
+                        _ = try await sendStreamingCommandUnlocked(
+                            .getPartialObject,
+                            params: [handle, offset, requestSize],
+                            allowCodes: [.ok]
+                        ) { slice in
+                            output.append(slice)
+                            let sliceCount = UInt32(slice.count)
+                            chunkBytesReceived += sliceCount
+                            offset += sliceCount
 
-                    if chunkResp.data.isEmpty {
-                        throw FujiError.emptyPayload(handle: handle)
+                            let elapsed = Date().timeIntervalSince(startTime)
+                            onProgress?(TransferProgress(
+                                handle: handle,
+                                filename: info.filename,
+                                bytesReceived: output.count,
+                                totalBytes: totalBytes,
+                                elapsedSeconds: elapsed
+                            ))
+                        }
+                    } catch let FujiError.ptpError(op, code)
+                        where effectiveChunk > FujiConstants.fallbackChunkSize && chunkBytesReceived == 0 {
+                        log(String(
+                            format: "GetPartialObject (%u bytes) returned PTP 0x%04X for op 0x%04X; falling back to 1 MiB chunks.",
+                            requestSize,
+                            code,
+                            op
+                        ))
+                        effectiveChunk = FujiConstants.fallbackChunkSize
+                        continue
                     }
 
-                    output.append(chunkResp.data)
-                    offset += UInt32(chunkResp.data.count)
+                    if chunkBytesReceived == 0 {
+                        throw FujiError.emptyPayload(handle: handle)
+                    }
+                }
 
-                    let elapsed = Date().timeIntervalSince(startTime)
-                    onProgress?(TransferProgress(
-                        handle: handle,
-                        filename: info.filename,
-                        bytesReceived: output.count,
-                        totalBytes: totalBytes,
-                        elapsedSeconds: elapsed
-                    ))
+                if info.isJPEG {
+                    let hasSOI = output.count >= 2 && output[output.startIndex] == 0xFF && output[output.startIndex + 1] == 0xD8
+                    if !hasSOI {
+                        log("Warning: \(info.filename) did not begin with JPEG SOI (0xFFD8)")
+                    }
                 }
 
                 let duration = Date().timeIntervalSince(startTime)
                 log(String(
-                    format: "Downloaded %@ (%.2f MB in %.2fs = %.2f MB/s)",
+                    format: "Downloaded %@ (%.2f MB in %.2fs = %.2f MB/s, %d req%@)",
                     info.filename,
                     Double(output.count) / 1_048_576.0,
                     duration,
-                    duration > 0 ? (Double(output.count) / 1_048_576.0) / duration : 0
+                    duration > 0 ? (Double(output.count) / 1_048_576.0) / duration : 0,
+                    chunkRequests,
+                    chunkRequests == 1 ? "" : "s"
                 ))
 
                 await resetExactSizeFlag()
-                return DownloadedPhoto(info: info, data: output, durationSeconds: duration)
+                return DownloadedPhoto(
+                    info: info,
+                    data: output,
+                    durationSeconds: duration,
+                    chunkRequests: chunkRequests
+                )
             } catch {
                 await resetExactSizeFlag()
                 throw error
@@ -576,6 +611,23 @@ public actor FujiClient {
         return try await receiveResponseUnlocked(for: op, allowCodes: allowCodes)
     }
 
+    private func sendStreamingCommandUnlocked(
+        _ op: PTPOpCode,
+        params: [UInt32],
+        allowCodes: Set<PTPResponseCode> = [.ok],
+        onDataSlice: (Data) -> Void
+    ) async throws -> CommandResult {
+        guard let conn = transport else { throw FujiError.notConnected }
+        let tx = nextTransactionID()
+        let packet = PTPBulkPacket.command(op, transactionID: tx, params: params).encode()
+        try await conn.send(packet)
+        return try await receiveStreamingResponseUnlocked(
+            for: op,
+            allowCodes: allowCodes,
+            onDataSlice: onDataSlice
+        )
+    }
+
     private func sendCommandWithDataUnlocked(
         _ op: PTPOpCode,
         params: [UInt32],
@@ -624,7 +676,60 @@ public actor FujiClient {
         }
     }
 
-    private func readNextBulkContainerUnlocked() async throws -> PTPBulkPacket {
+    private func receiveStreamingResponseUnlocked(
+        for op: PTPOpCode,
+        allowCodes: Set<PTPResponseCode>,
+        onDataSlice: (Data) -> Void
+    ) async throws -> CommandResult {
+        guard let conn = transport else { throw FujiError.notConnected }
+        let sliceSize = FujiConstants.streamReadSliceSize
+
+        while true {
+            let header = try await readNextBulkHeaderUnlocked()
+            let payloadLength = Int(header.length) - 12
+
+            switch header.type {
+            case .data:
+                var remaining = payloadLength
+                while remaining > 0 {
+                    if Task.isCancelled {
+                        throw FujiError.cancelled
+                    }
+                    let toRead = min(remaining, sliceSize)
+                    let slice = try await conn.receiveExact(toRead, timeoutSeconds: config.ioTimeoutSeconds)
+                    if slice.isEmpty {
+                        throw FujiError.connectionClosedByCamera
+                    }
+                    onDataSlice(slice)
+                    remaining -= slice.count
+                }
+            case .response:
+                let payload = payloadLength > 0
+                    ? try await conn.receiveExact(payloadLength, timeoutSeconds: config.ioTimeoutSeconds)
+                    : Data()
+                let rc = header.code
+                let allowedRaw = Set(allowCodes.map(\.rawValue))
+                if !allowedRaw.contains(rc) {
+                    throw FujiError.ptpError(op: op.rawValue, code: rc)
+                }
+                var respParams: [UInt32] = []
+                var reader = BinaryReader(payload)
+                while reader.remaining >= 4 {
+                    respParams.append(try reader.readUInt32())
+                }
+                return CommandResult(responseCode: rc, data: Data(), params: respParams)
+            case .event:
+                if payloadLength > 0 {
+                    _ = try await conn.receiveExact(payloadLength, timeoutSeconds: config.ioTimeoutSeconds)
+                }
+                log(String(format: "Ignored unsolicited PTP event container 0x%04X", header.code))
+            case .command:
+                throw FujiError.invalidPacket("Unexpected inbound command container 0x\(String(header.code, radix: 16))")
+            }
+        }
+    }
+
+    private func readNextBulkHeaderUnlocked() async throws -> (length: UInt32, type: PTPContainerType, code: UInt16, transactionID: UInt32) {
         guard let conn = transport else { throw FujiError.notConnected }
 
         // Read first 8 bytes first to detect Fujifilm's 8-byte goodbye packet [8, 0xffffffff].
@@ -638,7 +743,12 @@ public actor FujiClient {
         header12.append(first8)
         header12.append(next4)
 
-        let header = try PTPBulkPacket.decodeHeader(from: header12)
+        return try PTPBulkPacket.decodeHeader(from: header12)
+    }
+
+    private func readNextBulkContainerUnlocked() async throws -> PTPBulkPacket {
+        guard let conn = transport else { throw FujiError.notConnected }
+        let header = try await readNextBulkHeaderUnlocked()
         let payloadLength = Int(header.length) - 12
         let payload: Data
         if payloadLength > 0 {

@@ -11,8 +11,17 @@ public enum FujiConstants {
     /// Magic protocol version word sent in Fujifilm InitCommandRequest (little-endian).
     public static let protocolVersion: UInt32 = 0x8F53_E4F2
 
-    /// Standard Fujifilm partial-object chunk size (1 MiB).
-    public static let defaultChunkSize: UInt32 = 0x10_0000
+    /// Large partial-object chunk size (16 MiB) to minimize PTP stop-and-wait round-trips.
+    /// X100F firmware (`network_ptp_partial_object.c`) clamps to remaining object size and streams
+    /// one DATA container continuously; client falls back to `fallbackChunkSize` if rejected.
+    public static let defaultChunkSize: UInt32 = 16 * 1024 * 1024
+
+    /// Fallback partial-object chunk size (1 MiB) if a camera rejects larger requests.
+    public static let fallbackChunkSize: UInt32 = 0x10_0000
+
+    /// Streaming socket read slice (128 KiB) for smooth live progress, low memory overhead,
+    /// and per-slice idle timeout reset during large DATA containers.
+    public static let streamReadSliceSize: Int = 131_072
 
     /// Highest legacy Camera Remote protocol version negotiated via 0xDF24.
     public static let cameraRemoteVersion: UInt32 = 0x0002_000C
@@ -413,6 +422,14 @@ public struct DownloadedPhoto: Sendable {
     public let info: PTPObjectInfo
     public let data: Data
     public let durationSeconds: Double
+    public let chunkRequests: Int
+
+    public init(info: PTPObjectInfo, data: Data, durationSeconds: Double, chunkRequests: Int = 1) {
+        self.info = info
+        self.data = data
+        self.durationSeconds = durationSeconds
+        self.chunkRequests = chunkRequests
+    }
 
     public var megabytesPerSecond: Double {
         guard durationSeconds > 0 else { return 0 }

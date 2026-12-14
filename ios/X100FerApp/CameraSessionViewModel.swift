@@ -240,31 +240,52 @@ final class CameraSessionViewModel: ObservableObject {
                 self.startThumbnailWorkerIfNeeded()
             }
 
+            let albumIdentifier: String?
             do {
                 try await PhotoLibrarySaver.ensureAuthorized()
+                albumIdentifier = try await PhotoLibrarySaver.resolveAlbumIdentifier(fileIntoAlbum: fileIntoAlbum)
             } catch {
                 lastBannerMessage = error.localizedDescription
                 appendLog(error.localizedDescription)
                 return
             }
 
+            struct PendingSave {
+                let handle: UInt32
+                let byteCount: Int
+                let task: Task<Void, Error>
+            }
+
             var savedCount = 0
             var totalBytes = 0
+            var pendingSave: PendingSave?
             let batchStart = Date()
+
+            func flushPendingSave() async throws {
+                guard let pending = pendingSave else { return }
+                pendingSave = nil
+                try await pending.task.value
+                savedCount += 1
+                totalBytes += pending.byteCount
+                savedHandles.insert(pending.handle)
+                selectedHandles.remove(pending.handle)
+            }
 
             for (index, handle) in toDownload.enumerated() {
                 if Task.isCancelled { break }
 
+                let completedSoFar = savedCount
                 transferState = BatchTransferState(
                     currentIndex: index + 1,
                     totalCount: toDownload.count,
                     currentFilename: objectInfos[handle]?.filename ?? String(format: "DSCF%04u.JPG", handle),
                     currentProgress: 0,
                     speedMBps: 0,
-                    completedCount: savedCount
+                    completedCount: completedSoFar
                 )
 
                 do {
+                    // Download photo `i` over Wi-Fi while photo `i - 1` commits to Photos concurrently.
                     let photo = try await client.downloadPhoto(handle: handle) { [weak self] progress in
                         Task { @MainActor in
                             self?.transferState = BatchTransferState(
@@ -273,27 +294,58 @@ final class CameraSessionViewModel: ObservableObject {
                                 currentFilename: progress.filename,
                                 currentProgress: progress.fractionCompleted,
                                 speedMBps: progress.megabytesPerSecond,
-                                completedCount: savedCount
+                                completedCount: completedSoFar
                             )
                         }
                     }
 
                     objectInfos[handle] = photo.info
-                    try await PhotoLibrarySaver.saveJPEG(
-                        data: photo.data,
-                        filename: photo.info.filename,
-                        fileIntoAlbum: fileIntoAlbum
-                    )
-                    savedCount += 1
-                    totalBytes += photo.data.count
-                    savedHandles.insert(handle)
-                    selectedHandles.remove(handle)
+
+                    // Ensure the previous PhotoKit commit finishes before queuing the next one
+                    // so memory stays bounded while keeping the Wi-Fi link saturated.
+                    try await flushPendingSave()
+
+                    let photoData = photo.data
+                    let filename = photo.info.filename
+                    let captureDate = PhotoLibrarySaver.parseCaptureDate(photo.info.captureDate)
+                    let shouldFileIntoAlbum = fileIntoAlbum
+                    let saveTask = Task.detached(priority: .utility) {
+                        try await PhotoLibrarySaver.saveJPEG(
+                            data: photoData,
+                            filename: filename,
+                            captureDate: captureDate,
+                            fileIntoAlbum: shouldFileIntoAlbum,
+                            albumIdentifier: albumIdentifier
+                        )
+                    }
+                    pendingSave = PendingSave(handle: handle, byteCount: photoData.count, task: saveTask)
                 } catch {
+                    if let pending = pendingSave {
+                        pendingSave = nil
+                        if (try? await pending.task.value) != nil {
+                            savedCount += 1
+                            totalBytes += pending.byteCount
+                            savedHandles.insert(pending.handle)
+                            selectedHandles.remove(pending.handle)
+                        }
+                    }
                     if Task.isCancelled { break }
                     let msg = "Failed on #\(handle): \(error.localizedDescription)"
                     appendLog(msg)
                     lastBannerMessage = msg
                     break
+                }
+            }
+
+            if pendingSave != nil {
+                do {
+                    try await flushPendingSave()
+                } catch {
+                    if !Task.isCancelled {
+                        let msg = "Failed saving final photo: \(error.localizedDescription)"
+                        appendLog(msg)
+                        lastBannerMessage = msg
+                    }
                 }
             }
 

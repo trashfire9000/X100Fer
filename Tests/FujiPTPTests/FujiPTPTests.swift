@@ -11,14 +11,24 @@ final class MockX100FCameraTransport: FujiByteTransport, @unchecked Sendable {
     private var exactSizeEnabled = false
     private var requireApprovalPolls: Int
     private let photos: [UInt32: (filename: String, jpeg: Data, thumb: Data)]
+    private let maxResponseChunkBytes: Int?
+    private let failChunkSizesAbove: UInt32?
     private(set) var receivedGoodbye = false
     private(set) var receivedOpenSession = false
     private(set) var receivedClientState: UInt16?
     private(set) var maxPartialRequestBytes: UInt32 = 0
+    private(set) var partialRequestCount: Int = 0
 
-    init(requireApprovalPolls: Int = 1, photos: [UInt32: (filename: String, jpeg: Data, thumb: Data)]) {
+    init(
+        requireApprovalPolls: Int = 1,
+        photos: [UInt32: (filename: String, jpeg: Data, thumb: Data)],
+        maxResponseChunkBytes: Int? = nil,
+        failChunkSizesAbove: UInt32? = nil
+    ) {
         self.requireApprovalPolls = requireApprovalPolls
         self.photos = photos
+        self.maxResponseChunkBytes = maxResponseChunkBytes
+        self.failChunkSizesAbove = failChunkSizesAbove
     }
 
     func connect(host: String, port: UInt16, pinToWiFi: Bool, timeoutSeconds: Double) async throws {}
@@ -183,12 +193,18 @@ final class MockX100FCameraTransport: FujiByteTransport, @unchecked Sendable {
             let handle = params[0]
             let offset = Int(params[1])
             let requested = Int(params[2])
+            partialRequestCount += 1
             maxPartialRequestBytes = max(maxPartialRequestBytes, params[2])
+            if let limit = failChunkSizesAbove, params[2] > limit {
+                enqueueResponseLocked(code: PTPResponseCode.parameterNotSupported.rawValue, tx: tx)
+                return
+            }
             guard let photo = photos[handle], offset < photo.jpeg.count else {
                 enqueueResponseLocked(code: PTPResponseCode.invalidObjectHandle.rawValue, tx: tx)
                 return
             }
-            let end = min(photo.jpeg.count, offset + requested)
+            let effectiveReply = maxResponseChunkBytes.map { min(requested, $0) } ?? requested
+            let end = min(photo.jpeg.count, offset + effectiveReply)
             let chunk = Data(photo.jpeg[offset..<end])
             enqueueDataAndOKLocked(op: code, tx: tx, payload: chunk)
 
@@ -253,6 +269,23 @@ final class MockX100FCameraTransport: FujiByteTransport, @unchecked Sendable {
             w.writeUInt16(u)
         }
         w.writeUInt16(0)
+    }
+}
+
+private final class ProgressRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [TransferProgress] = []
+
+    func record(_ progress: TransferProgress) {
+        lock.lock()
+        items.append(progress)
+        lock.unlock()
+    }
+
+    var values: [TransferProgress] {
+        lock.lock()
+        defer { lock.unlock() }
+        return items
     }
 }
 
@@ -341,14 +374,18 @@ final class FujiPTPTests: XCTestCase {
         XCTAssertEqual(thumb, fakeThumb)
 
         // Full download should flip 0xD227=1, fetch true 2.4MB size, and download in 1MiB chunks
-        var progressUpdates: [TransferProgress] = []
+        // while streaming progress every 128 KiB slice.
+        let recorder = ProgressRecorder()
         let photo = try await client.downloadPhoto(handle: 2) { progress in
-            progressUpdates.append(progress)
+            recorder.record(progress)
         }
+        let progressUpdates = recorder.values
         XCTAssertEqual(photo.info.filename, "DSCF0002.JPG")
         XCTAssertEqual(photo.data.count, bigJPEG.count)
         XCTAssertEqual(photo.data, bigJPEG)
-        XCTAssertEqual(progressUpdates.count, 3)
+        XCTAssertEqual(photo.chunkRequests, 3)
+        XCTAssertEqual(mock.partialRequestCount, 3)
+        XCTAssertGreaterThanOrEqual(progressUpdates.count, 18)
         XCTAssertEqual(progressUpdates.last?.fractionCompleted, 1.0)
         XCTAssertEqual(mock.maxPartialRequestBytes, 0x10_0000)
 
@@ -395,6 +432,86 @@ final class FujiPTPTests: XCTestCase {
             }
         }
 
+        await client.disconnect()
+    }
+
+    func testDefault16MiBStreamingSingleRequestDownload() async throws {
+        // 3.5 MiB synthetic JPEG should download in ONE GetPartialObject request with default 16 MiB chunk,
+        // while still emitting frequent 128 KiB streaming progress updates.
+        var bigJPEG = Data([0xFF, 0xD8, 0xFF, 0xE1])
+        bigJPEG.append(Data((0..<(3_670_000)).map { UInt8(($0 * 7) & 0xFF) }))
+        bigJPEG.append(Data([0xFF, 0xD9]))
+
+        let mock = MockX100FCameraTransport(
+            requireApprovalPolls: 0,
+            photos: [1: ("DSCF0100.JPG", bigJPEG, Data([0xFF, 0xD8, 0xFF, 0xD9]))]
+        )
+        let client = FujiClient(
+            configuration: FujiClientConfiguration(pinToWiFi: false),
+            transportFactory: { mock }
+        )
+
+        _ = try await client.connect()
+        let recorder = ProgressRecorder()
+        let photo = try await client.downloadPhoto(handle: 1) { progress in
+            recorder.record(progress)
+        }
+
+        XCTAssertEqual(photo.data, bigJPEG)
+        XCTAssertEqual(photo.chunkRequests, 1)
+        XCTAssertEqual(mock.partialRequestCount, 1)
+        XCTAssertEqual(mock.maxPartialRequestBytes, UInt32(bigJPEG.count))
+        XCTAssertGreaterThanOrEqual(recorder.values.count, 28)
+        XCTAssertEqual(recorder.values.last?.bytesReceived, bigJPEG.count)
+        await client.disconnect()
+    }
+
+    func testShortCameraRepliesAdvanceByActualBytesReturned() async throws {
+        // Client asks for up to 16 MiB, camera caps each reply to 512 KiB.
+        var jpeg = Data([0xFF, 0xD8, 0xFF, 0xE1])
+        jpeg.append(Data((0..<(1_800_000)).map { UInt8(($0 ^ 0x5A) & 0xFF) }))
+        jpeg.append(Data([0xFF, 0xD9]))
+
+        let mock = MockX100FCameraTransport(
+            requireApprovalPolls: 0,
+            photos: [1: ("DSCF0101.JPG", jpeg, Data([0xFF, 0xD8, 0xFF, 0xD9]))],
+            maxResponseChunkBytes: 512 * 1024
+        )
+        let client = FujiClient(
+            configuration: FujiClientConfiguration(pinToWiFi: false),
+            transportFactory: { mock }
+        )
+
+        _ = try await client.connect()
+        let photo = try await client.downloadPhoto(handle: 1)
+
+        XCTAssertEqual(photo.data, jpeg)
+        XCTAssertEqual(photo.chunkRequests, 4) // 1.8 MB / 512 KiB = 4 replies
+        await client.disconnect()
+    }
+
+    func testLargeChunkRejectionFallsBackTo1MiB() async throws {
+        // Camera rejects GetPartialObject requests larger than 1 MiB with 0x2006.
+        var jpeg = Data([0xFF, 0xD8, 0xFF, 0xE1])
+        jpeg.append(Data((0..<(2_200_000)).map { UInt8(($0 + 13) & 0xFF) }))
+        jpeg.append(Data([0xFF, 0xD9]))
+
+        let mock = MockX100FCameraTransport(
+            requireApprovalPolls: 0,
+            photos: [1: ("DSCF0102.JPG", jpeg, Data([0xFF, 0xD8, 0xFF, 0xD9]))],
+            failChunkSizesAbove: FujiConstants.fallbackChunkSize
+        )
+        let client = FujiClient(
+            configuration: FujiClientConfiguration(pinToWiFi: false),
+            transportFactory: { mock }
+        )
+
+        _ = try await client.connect()
+        let photo = try await client.downloadPhoto(handle: 1)
+
+        XCTAssertEqual(photo.data, jpeg)
+        // 1 failed 2.2 MB request + 3 succeeded 1 MiB requests = 4 total requests
+        XCTAssertEqual(mock.partialRequestCount, 4)
         await client.disconnect()
     }
 }

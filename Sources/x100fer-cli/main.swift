@@ -106,13 +106,15 @@ struct X100FerCLI {
             case "bench":
                 let handles = await client.handles(newestFirst: true)
                 let handle = UInt32(flagValue("--handle", in: args) ?? "") ?? handles.first ?? 1
-                let sizesKB: [UInt32] = [256, 512, 1024]
-                print("\nBenchmarking handle #\(handle) across chunk sizes:")
+                let sizesKB: [UInt32] = [1024, 4096, 8192, 16384]
+                print("\nBenchmarking handle #\(handle) across streaming chunk sizes (1 / 4 / 8 / 16 MiB):")
                 for kb in sizesKB {
                     let photo = try await client.downloadPhoto(handle: handle, chunkSize: kb * 1024)
                     print(String(
-                        format: "  chunk=%4u KiB -> %@  %.2f MB in %.2fs  (%.2f MB/s)",
+                        format: "  chunk=%5u KiB (%2d req%@) -> %@  %.2f MB in %.2fs  (%.2f MB/s)",
                         kb,
+                        photo.chunkRequests,
+                        photo.chunkRequests == 1 ? " " : "s",
                         photo.info.filename,
                         Double(photo.data.count) / 1_048_576.0,
                         photo.durationSeconds,
@@ -144,7 +146,7 @@ struct X100FerCLI {
         Usage:
           x100fer-cli info [--host 192.168.0.1] [--verbose]
           x100fer-cli list [--limit 20]
-          x100fer-cli download [--handle N | --latest 5] [--out ./downloads] [--chunk-kb 1024]
+          x100fer-cli download [--handle N | --latest 5] [--out ./downloads] [--chunk-kb 16384]
           x100fer-cli bench [--handle N]
 
         Options:

@@ -16,17 +16,19 @@ targets:
     deploymentTarget: "16.0"
     sources:
       - path: X100FerApp
+        excludes:
+          - Info.plist
     dependencies:
       - package: X100FerCore
         product: FujiPTP
-    info:
-      path: X100FerApp/Info.plist
     settings:
       base:
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: X100FerApp/Info.plist
         PRODUCT_BUNDLE_IDENTIFIER: com.trashfire9000.X100Fer
         PRODUCT_NAME: X100Fer
-        MARKETING_VERSION: "0.1.0"
-        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "0.1.1"
+        CURRENT_PROJECT_VERSION: "2"
         SWIFT_VERSION: "5.7"
         TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

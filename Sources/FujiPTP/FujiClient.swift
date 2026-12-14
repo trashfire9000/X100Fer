@@ -269,11 +269,20 @@ public actor FujiClient {
     /// Fetches the embedded JPEG thumbnail for a photo handle.
     public func fetchThumbnail(handle: UInt32) async throws -> Data {
         try await withIOLock {
-            // Newer Fujifilm cameras (> 0x20006) block on GetThumb unless GetObjectInfo is called first.
+            // Query GetObjectInfo first when remoteVersion is present (required on newer Fujifilm
+            // bodies to avoid GetThumb blocking) or if GetThumb alone fails.
             if let rv = remoteVersion, rv > 0x0002_0006 {
                 _ = try? await sendCommandUnlocked(.getObjectInfo, params: [handle])
             }
-            let result = try await sendCommandUnlocked(.getThumb, params: [handle])
+            let result: CommandResult
+            do {
+                result = try await sendCommandUnlocked(.getThumb, params: [handle])
+            } catch {
+                // Retry once after priming object metadata with GetObjectInfo.
+                log("GetThumb #\(handle) failed (\(error.localizedDescription)); retrying after GetObjectInfo...")
+                _ = try? await sendCommandUnlocked(.getObjectInfo, params: [handle])
+                result = try await sendCommandUnlocked(.getThumb, params: [handle])
+            }
             guard result.data.count >= 100 else {
                 throw FujiError.emptyPayload(handle: handle)
             }
@@ -312,12 +321,12 @@ public actor FujiClient {
                 }
 
                 let totalBytes = Int(info.compressedSize)
-                guard totalBytes > 0 else {
-                    throw FujiError.emptyPayload(handle: handle)
+                guard totalBytes > 0, totalBytes < 256 * 1024 * 1024 else {
+                    throw FujiError.invalidPacket("Unexpected object size \(info.compressedSize) bytes for #\(handle)")
                 }
 
                 var output = Data()
-                output.reserveCapacity(totalBytes)
+                output.reserveCapacity(min(totalBytes, 32 * 1024 * 1024))
 
                 let startTime = Date()
                 var offset: UInt32 = 0
@@ -407,19 +416,23 @@ public actor FujiClient {
     }
 
     private func configureGallerySessionUnlocked() async throws {
-        // Choose ClientState matching libfuji's fuji_config_init_mode()
+        // Choose ClientState prioritizing the camera's reported mode so Browse Camera
+        // (fullAccess = 2) always configures viewAllImages instead of getting stuck in remoteMode.
         let desiredClientState: FujiClientState
-        if remoteVersion != nil || cameraState == .remoteAccess {
-            desiredClientState = .remoteMode
-        } else if cameraState == .multipleTransfer {
+        switch cameraState {
+        case .multipleTransfer:
             desiredClientState = .viewMultiple
-        } else if cameraState == .pcAutoSave {
-            desiredClientState = .oldRemote
-        } else {
+        case .fullAccess:
             desiredClientState = .viewAllImages
+        case .pcAutoSave:
+            desiredClientState = .oldRemote
+        case .remoteAccess:
+            desiredClientState = .remoteMode
+        default:
+            desiredClientState = (remoteVersion != nil) ? .remoteMode : .viewAllImages
         }
 
-        log("Setting ClientState (0xDF01) -> \(desiredClientState.rawValue)")
+        log("Setting ClientState (0xDF01) -> \(desiredClientState.rawValue) (cameraState=\(cameraState))")
         try await setPropUInt16Unlocked(.clientState, value: desiredClientState.rawValue)
         try await pollEventsUnlocked()
 
@@ -427,17 +440,17 @@ public actor FujiClient {
             return
         }
 
-        // Configure version property
+        // Configure version property matching camera mode.
         if cameraState == .pcAutoSave {
             if let v = try await readOptionalUInt32PropUnlocked(.autoSaveVersion) {
                 try await setPropUInt32Unlocked(.autoSaveVersion, value: v)
             }
-        } else if remoteVersion == nil {
+        } else if desiredClientState == .viewAllImages {
             if let v = try await readOptionalUInt32PropUnlocked(.getObjectVersion) {
                 log(String(format: "Echoing GetObjectVersion (0xDF22): 0x%X", v))
                 try await setPropUInt32Unlocked(.getObjectVersion, value: v)
             }
-        } else {
+        } else if remoteVersion != nil {
             try await setPropUInt32Unlocked(.remoteVersion, value: FujiConstants.cameraRemoteVersion)
             if cameraState == .remoteAccess {
                 try await switchRemoteToImageGalleryUnlocked()
@@ -512,14 +525,17 @@ public actor FujiClient {
             return nil
         }
         var reader = BinaryReader(resp.data)
+        let parsed: UInt32
         if resp.data.count >= 4 {
-            return try reader.readUInt32()
+            parsed = try reader.readUInt32()
         } else if resp.data.count >= 2 {
-            return UInt32(try reader.readUInt16())
+            parsed = UInt32(try reader.readUInt16())
         } else if resp.data.count >= 1 {
-            return UInt32(try reader.readUInt8())
+            parsed = UInt32(try reader.readUInt8())
+        } else {
+            return nil
         }
-        return nil
+        return parsed == 0xFFFF_FFFF ? nil : parsed
     }
 
     private func setPropUInt16Unlocked(_ prop: FujiDevicePropCode, value: UInt16) async throws {

@@ -42,6 +42,20 @@ final class CameraSessionViewModel: ObservableObject {
     private var thumbnailWorkerTask: Task<Void, Never>?
     private var activeTransferTask: Task<Void, Never>?
 
+    private static var logFileURL: URL? {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("x100fer-last.log")
+    }
+
+    init() {
+        if let url = Self.logFileURL,
+           let saved = try? String(contentsOf: url, encoding: .utf8),
+           !saved.isEmpty {
+            let previous = saved.components(separatedBy: .newlines).filter { !$0.isEmpty }
+            logs = ["--- Previous session log ---"] + previous.suffix(120) + ["--- New session ---"]
+        }
+    }
+
     var isTransferring: Bool {
         transferState != nil
     }
@@ -84,7 +98,7 @@ final class CameraSessionViewModel: ObservableObject {
                 self.thumbnailWorkerTask?.cancel()
                 self.thumbnailWorkerTask = nil
                 self.phase = .connected(info)
-                self.appendLog("Ready: \(info.cameraName) — \(orderedHandles.count) photos")
+                self.appendLog("Ready: \(info.cameraName) — state=\(info.cameraState), count=\(orderedHandles.count), remoteVer=\(info.remoteVersion.map { String(format: "0x%X", $0) } ?? "nil")")
             } catch {
                 self.phase = .failed(error.localizedDescription)
                 self.appendLog("Connect error: \(error.localizedDescription)")
@@ -138,6 +152,8 @@ final class CameraSessionViewModel: ObservableObject {
                     let jpegData = try await client.fetchThumbnail(handle: handle)
                     if let image = UIImage(data: jpegData) {
                         thumbnails[handle] = image
+                    } else {
+                        appendLog("Thumb #\(handle): UIImage failed to decode \(jpegData.count) bytes")
                     }
                 } catch {
                     if Task.isCancelled { break }
@@ -305,6 +321,10 @@ final class CameraSessionViewModel: ObservableObject {
         logs.append(line)
         if logs.count > 250 {
             logs.removeFirst(logs.count - 250)
+        }
+        if let url = Self.logFileURL {
+            let text = logs.suffix(150).joined(separator: "\n")
+            try? text.write(to: url, atomically: true, encoding: .utf8)
         }
     }
 }

@@ -48,8 +48,14 @@ jobs:
             AD_HOC_CODE_SIGNING_ALLOWED=NO \
             build
 
-      - name: Package unsigned X100Fer.ipa for SideStore
+      - name: Verify Info.plist privacy keys and package X100Fer.ipa
         run: |
+          PLIST="build/DerivedData/Build/Products/Release-iphoneos/X100Fer.app/Info.plist"
+          plutil -p "$PLIST"
+          plutil -p "$PLIST" | grep -q "NSPhotoLibraryUsageDescription"
+          plutil -p "$PLIST" | grep -q "NSPhotoLibraryAddUsageDescription"
+          plutil -p "$PLIST" | grep -q "NSLocalNetworkUsageDescription"
+          plutil -p "$PLIST" | grep -q "NSAllowsLocalNetworking"
           rm -rf build/Payload build/X100Fer.ipa
           mkdir -p build/Payload
           cp -R build/DerivedData/Build/Products/Release-iphoneos/X100Fer.app build/Payload/X100Fer.app
